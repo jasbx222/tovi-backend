@@ -482,6 +482,7 @@ public static class FilesApi
             return Results.File(path, file.ContentType, file.OriginalName);
         });
 
+        app.MapGet("/api/payments/status", (IConfiguration configuration) => Results.Ok(new { online = configuration.GetValue("Payments:OnlineEnabled", true) }));
         app.MapPost("/api/payments/webhook", Webhook);
         app.MapGet("/api/payments/{id:guid}/checkout", Checkout);
         app.MapPost("/api/payments/{id:guid}/dev-confirm", DevConfirm);

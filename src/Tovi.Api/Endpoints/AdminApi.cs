@@ -19,6 +19,7 @@ public record NoticeBody(string Title, string Body, NotificationType Type, Notif
 public record FaqBody(string Question, string Answer, int SortOrder);
 public record GuideBody(string Title, string Body);
 public record ParameterBody(string Key, string Value);
+public record HourCodesBody(int Count, DateTime? ExpiresAt);
 public record HourPackageBody(string Name, int MonthlyHoursLimit, int ValidityDays, long PriceIqd, ReportLevel ReportLevel, bool AttendanceEnabled, bool ExportEnabled, bool IsActive, DateTime? CodeExpiresAt);
 public record PoolBody(int Minutes, string Note);
 
@@ -227,6 +228,29 @@ public static class AdminApi
             return Results.Ok(await db.HourPackages.OrderBy(p => p.Name).ToListAsync(ct));
         });
         admin.MapPost("/hour-packages", CreateHourPackage);
+        admin.MapGet("/hour-packages/{id:guid}/codes", async (Guid id, HttpContext http, ToviDb db, CancellationToken ct) =>
+        {
+            Http.Me(http, UserType.Admin).Require(PermissionCatalog.View("hour-packages"));
+            var rows = await db.HourPackageCodes.Where(c => c.PackageId == id).OrderByDescending(c => c.ExpiresAt).ToListAsync(ct);
+            return Results.Ok(rows.Select(c => new { c.Id, c.Code, c.Status, c.ExpiresAt }));
+        });
+        admin.MapPost("/hour-packages/{id:guid}/codes", async (Guid id, HourCodesBody body, HttpContext http, ToviDb db, IClock clock, CancellationToken ct) =>
+        {
+            Http.Me(http, UserType.Admin).Require(PermissionCatalog.Create("hour-packages"));
+            if (!await db.HourPackages.AnyAsync(p => p.Id == id, ct))
+                throw new RuleException("not_found", "Hour package was not found.", 404);
+            if (body.Count is < 1 or > 100)
+                throw new RuleException("invalid_count", "Count must be between 1 and 100.");
+            var expires = body.ExpiresAt ?? clock.UtcNow.AddDays(365);
+            if (expires <= clock.UtcNow)
+                throw new RuleException("invalid_expiry", "The expiry date must be in the future.");
+            var made = new List<HourPackageCode>();
+            for (var i = 0; i < body.Count; i++)
+                made.Add(new HourPackageCode { Id = Guid.NewGuid(), PackageId = id, Code = CodeNumbers.New16(), Status = HourCodeStatus.Unused, ExpiresAt = expires });
+            db.HourPackageCodes.AddRange(made);
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new { codes = made.Select(c => new { c.Id, c.Code, c.Status, c.ExpiresAt }) });
+        });
 
         admin.MapGet("/codes", async (HttpContext http, ToviDb db, int? page, int? pageSize, CancellationToken ct) =>
         {

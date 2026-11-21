@@ -7,6 +7,7 @@ using Tovi.Domain;
 namespace Tovi.Api.Endpoints;
 
 public record CourseBody(string Title, string? Description, Guid? TeacherId, Guid? LearningDomainId, Guid? SectionId, Guid? GradeId, Guid? SubjectId);
+public record CourseUpdateBody(string? Title, string? Description, Guid? SubjectId, Guid? GradeId, Guid? SectionId);
 public record ChapterBody(Guid CourseId, string Title);
 public record LessonBody(Guid ChapterId, string Title, string? VideoReference, bool IsFree = false);
 public record LessonUpdateBody(string? Title, string? VideoReference, bool? IsFree);
@@ -152,6 +153,43 @@ public static class ContentApi
     {
         group.MapGet("/courses", ListCourses);
         group.MapPost("/courses", CreateCourse);
+        group.MapGet("/catalog", async (HttpContext http, ToviDb db, CancellationToken ct) =>
+        {
+            Portal(http);
+            return Results.Ok(new
+            {
+                subjects = await db.Subjects.OrderBy(x => x.Name).Select(x => new { x.Id, x.Name }).ToListAsync(ct),
+                grades = await db.Grades.OrderBy(x => x.Name).Select(x => new { x.Id, x.Name }).ToListAsync(ct),
+                sections = await db.Sections.OrderBy(x => x.Name).Select(x => new { x.Id, x.Name }).ToListAsync(ct)
+            });
+        });
+        group.MapGet("/courses/{id:guid}", async (Guid id, HttpContext http, ToviDb db, CancellationToken ct) =>
+        {
+            Portal(http).Require(PermissionCatalog.View("courses"));
+            await OwnCourse(http, db, id, ct);
+            var course = await db.Courses.FirstAsync(c => c.Id == id, ct);
+            var chapters = await db.Chapters.CountAsync(c => c.CourseId == id, ct);
+            var lessons = await db.Lessons.CountAsync(l => db.Chapters.Any(c => c.Id == l.ChapterId && c.CourseId == id), ct);
+            var free = await db.Lessons.CountAsync(l => l.IsFree && db.Chapters.Any(c => c.Id == l.ChapterId && c.CourseId == id), ct);
+            return Results.Ok(new { course.Id, course.Title, course.Description, course.SubjectId, course.GradeId, course.SectionId, coverUrl = Media.Url(course.CoverFileId), chapters, lessons, freeLessons = free });
+        });
+        group.MapPut("/courses/{id:guid}", async (Guid id, CourseUpdateBody body, HttpContext http, ToviDb db, CancellationToken ct) =>
+        {
+            Portal(http).Require(PermissionCatalog.Update("courses"));
+            await OwnCourse(http, db, id, ct);
+            var course = await db.Courses.FirstAsync(c => c.Id == id, ct);
+            if (body.Title is not null)
+            {
+                if (string.IsNullOrWhiteSpace(body.Title)) throw new RuleException("title_required", "Write the course title.");
+                course.Title = body.Title.Trim();
+            }
+            if (body.Description is not null) course.Description = string.IsNullOrWhiteSpace(body.Description) ? null : body.Description.Trim();
+            if (body.SubjectId is not null) course.SubjectId = body.SubjectId;
+            if (body.GradeId is not null) course.GradeId = body.GradeId;
+            if (body.SectionId is not null) course.SectionId = body.SectionId;
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new { course.Id, course.Title, course.Description });
+        });
         group.MapGet("/courses/{id:guid}/chapters", async (Guid id, HttpContext http, ToviDb db, CancellationToken ct) =>
         {
             await OwnCourse(http, db, id, ct);
@@ -607,10 +645,13 @@ public static class ContentApi
         return Results.Ok(new { canceled = true });
     }
 
-    static async Task<IResult> SelfServe(AssignBody body, HttpContext http, CommerceWork commerce, CancellationToken ct)
+    static async Task<IResult> SelfServe(AssignBody body, HttpContext http, CommerceWork commerce, IConfiguration configuration, CancellationToken ct)
     {
         var actor = Portal(http);
         actor.Require(PermissionCatalog.Create("subscriptions"));
+        // Online payment can be paused; the admin still assigns plans for cash.
+        if (!configuration.GetValue("Payments:OnlineEnabled", true))
+            throw new RuleException("payments_paused", "Online payment is paused. Contact the administration to subscribe.", 409);
         if (body.UserId != actor.Owner.Id)
             throw new RuleException("forbidden", "You can only buy a plan for your own account.", 403);
         var (subscription, payment, url) = await commerce.AssignAsync(actor.Owner.Id, body.PlanId, false, ct);
@@ -637,10 +678,20 @@ public static class ContentApi
         var actor = Http.Me(http, UserType.InstituteManager);
         actor.Require(PermissionCatalog.Create("teachers"));
         RuleException.Require(AccountRules.Phone(body.Phone));
-        RuleException.Require(AccountRules.Password(body.Password));
         var phone = Http.Digits(body.Phone);
-        if (await db.Users.AnyAsync(u => u.Phone == phone, ct))
-            throw new RuleException("phone_taken", "This phone is already registered.", 409);
+        var existing = await db.Users.FirstOrDefaultAsync(u => u.Phone == phone, ct);
+        if (existing is not null)
+        {
+            // A registered teacher is linked to the institute; any other account type keeps the phone.
+            if (existing.Type != UserType.Teacher)
+                throw new RuleException("phone_taken", "This phone is already registered.", 409);
+            if (await db.InstituteTeachers.AnyAsync(x => x.InstituteId == actor.Owner.Id && x.TeacherId == existing.Id, ct))
+                throw new RuleException("already_linked", "This teacher is already linked to the institute.", 409);
+            db.InstituteTeachers.Add(new InstituteTeacher { Id = Guid.NewGuid(), InstituteId = actor.Owner.Id, TeacherId = existing.Id });
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new { existing.Id, existing.FirstName, existing.Phone, linked = true });
+        }
+        RuleException.Require(AccountRules.Password(body.Password));
         var user = new User
         {
             Id = Guid.NewGuid(),

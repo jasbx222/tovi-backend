@@ -185,7 +185,14 @@ public sealed class HourWork(ToviDb db, IClock clock)
     public async Task<VirtualClassroom> OpenClassroomAsync(Guid teacherId, string title, CancellationToken cancellationToken)
     {
         var hour = await ActiveHourAsync(teacherId, cancellationToken);
-        RuleException.Require(HourRules.CanOpenClassroom(hour is not null, hour?.RemainingMinutes ?? 0, hour?.EndsAt ?? DateTime.MinValue, clock.UtcNow));
+        // An institute teacher can open a room when the institute pool still has minutes to fund its sessions.
+        var pooled = hour is null && await (
+            from link in db.InstituteTeachers
+            join pool in db.HourPools on link.InstituteId equals pool.InstituteId
+            where link.TeacherId == teacherId && pool.RemainingMinutes > 0
+            select link.Id).AnyAsync(cancellationToken);
+        if (!pooled)
+            RuleException.Require(HourRules.CanOpenClassroom(hour is not null, hour?.RemainingMinutes ?? 0, hour?.EndsAt ?? DateTime.MinValue, clock.UtcNow));
         var room = new VirtualClassroom
         {
             Id = Guid.NewGuid(),

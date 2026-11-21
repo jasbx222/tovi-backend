@@ -64,6 +64,7 @@ public sealed class ToviFactory : WebApplicationFactory<Program>
         builder.UseSetting("Jwt:Issuer", "tovi");
         builder.UseSetting("Jwt:Audience", "tovi");
         builder.UseSetting("Payments:WebhookSecret", "test-webhook");
+        builder.UseSetting("Payments:OnlineEnabled", "true");
         builder.UseSetting("Auth:PermitPerMinute", "1000");
         builder.UseSetting("Firebase:Environment", "test");
         builder.UseSetting("LiveKit:Host", "https://livekit.test");
